@@ -5,7 +5,7 @@ import { deleteUser, deleteMultipleUsers, deleteAllUsers } from "../api";
 
 import UsersTable from "../components/tables/UsersTable";
 import { useToast } from "../components/ui/useToast";
-import { useClassroomUsers } from "../hooks/useClassroomUsers";
+import  useClassroomUsers  from "../hooks/useClassroomUsers";
 
 /**
  * UsersPage
@@ -21,6 +21,7 @@ import { useClassroomUsers } from "../hooks/useClassroomUsers";
  * - Avatar caching handled by UsersTable.
  * - Cache invalidation handled by the hook after mutations.
  */
+
 const UsersPage = () => {
   const { classroomId } = useParams();
   const { toast } = useToast();
