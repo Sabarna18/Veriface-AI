@@ -12,21 +12,33 @@ import { getCachedImage, setCachedImage } from "../../utils/cache/imageCache";
  * ---------------------
  * Loads face images from IndexedDB first.
  * Fetches from the backend only on a cache miss.
+ *
+ * Images are rendered using temporary object URLs.
+ * Object URLs are revoked when the component unmounts
+ * or the user/classroom identity changes.
  */
 const UserAvatar = ({ userId, classroomId }) => {
-  const [imageUrl, setImageUrl] = useState(null);
-  const [failed, setFailed] = useState(false);
+  const [avatar, setAvatar] = useState({
+    key: null,
+    imageUrl: null,
+    failed: false,
+  });
+
+  const avatarKey = `${classroomId}:${userId}`;
 
   useEffect(() => {
     let active = true;
     let objectUrl = null;
 
     const loadAvatar = async () => {
-      setImageUrl(null);
-      setFailed(false);
-
       if (!userId || !classroomId) {
-        setFailed(true);
+        if (active) {
+          setAvatar({
+            key: avatarKey,
+            imageUrl: null,
+            failed: true,
+          });
+        }
         return;
       }
 
@@ -63,16 +75,24 @@ const UserAvatar = ({ userId, classroomId }) => {
 
         if (!active) return;
 
-        // 4. Create a browser object URL.
+        // 4. Create a temporary browser object URL.
         objectUrl = URL.createObjectURL(blob);
 
-        setImageUrl(objectUrl);
+        setAvatar({
+          key: avatarKey,
+          imageUrl: objectUrl,
+          failed: false,
+        });
       } catch (error) {
         if (!active) return;
 
         console.warn(`[VeriFace] Failed to load avatar for ${userId}:`, error);
 
-        setFailed(true);
+        setAvatar({
+          key: avatarKey,
+          imageUrl: null,
+          failed: true,
+        });
       }
     };
 
@@ -85,19 +105,23 @@ const UserAvatar = ({ userId, classroomId }) => {
         URL.revokeObjectURL(objectUrl);
       }
     };
-  }, [userId, classroomId]);
+  }, [userId, classroomId, avatarKey]);
+
+  // Never display an avatar belonging to another identity.
+  const isCurrentAvatar = avatar.key === avatarKey;
 
   return (
     <div className="relative w-10 h-10 rounded-full overflow-hidden bg-gray-100 border flex items-center justify-center">
-      {imageUrl && !failed ? (
+      {isCurrentAvatar && avatar.imageUrl && !avatar.failed ? (
         <img
-          src={imageUrl}
+          src={avatar.imageUrl}
           alt={`Avatar of ${userId}`}
           className="w-full h-full object-cover"
+          loading="lazy"
         />
       ) : (
         <span className="text-xs font-semibold text-gray-400">
-          {failed ? "N/A" : "..."}
+          {isCurrentAvatar && avatar.failed ? "N/A" : "..."}
         </span>
       )}
     </div>
@@ -109,6 +133,15 @@ const UserAvatar = ({ userId, classroomId }) => {
  * -----------
  * Displays classroom-scoped users supplied by
  * useClassroomUsers through UsersPage.
+ *
+ * Features:
+ * - IndexedDB avatar caching
+ * - User search
+ * - Select individual users
+ * - Select all filtered users
+ * - Pagination
+ * - User navigation
+ * - User deletion
  */
 const UsersTable = ({
   users = [],
@@ -146,20 +179,25 @@ const UsersTable = ({
   const totalUsers = filteredUsers.length;
   const totalPages = Math.ceil(totalUsers / pageSize);
 
-  // Keep the current page valid when the dataset changes.
-  useEffect(() => {
-    setCurrentPage((page) => Math.min(page, Math.max(1, totalPages)));
-  }, [totalPages]);
+  /*
+   * Clamp the page during rendering instead of using
+   * an effect to synchronize currentPage with totalPages.
+   *
+   * This avoids setState-in-effect lint errors and
+   * prevents invalid pagination after dataset changes.
+   */
+  const safeCurrentPage = Math.min(currentPage, Math.max(1, totalPages));
 
   const paginatedUsers = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
+    const start = (safeCurrentPage - 1) * pageSize;
 
     return filteredUsers.slice(start, start + pageSize);
-  }, [filteredUsers, currentPage, pageSize]);
+  }, [filteredUsers, safeCurrentPage, pageSize]);
 
-  const startEntry = totalUsers === 0 ? 0 : (currentPage - 1) * pageSize + 1;
+  const startEntry =
+    totalUsers === 0 ? 0 : (safeCurrentPage - 1) * pageSize + 1;
 
-  const endEntry = Math.min(currentPage * pageSize, totalUsers);
+  const endEntry = Math.min(safeCurrentPage * pageSize, totalUsers);
 
   /* =======================
      SELECTION
@@ -202,7 +240,7 @@ const UsersTable = ({
   const pageNumbers = useMemo(() => {
     const pages = [];
 
-    const start = Math.max(1, currentPage - 2);
+    const start = Math.max(1, safeCurrentPage - 2);
     const end = Math.min(totalPages, start + 4);
 
     for (let page = start; page <= end; page++) {
@@ -210,13 +248,13 @@ const UsersTable = ({
     }
 
     return pages;
-  }, [currentPage, totalPages]);
+  }, [safeCurrentPage, totalPages]);
 
   /* =======================
      EMPTY STATE
      ======================= */
 
-  if (!users || users.length === 0) {
+  if (users.length === 0) {
     return (
       <div className="mt-8 bg-white border rounded-2xl p-10 text-center shadow-sm">
         <h3 className="text-lg font-semibold text-gray-900">No Users Found</h3>
@@ -227,6 +265,10 @@ const UsersTable = ({
       </div>
     );
   }
+
+  /* =======================
+     RENDER
+     ======================= */
 
   return (
     <div className="mt-8 bg-white rounded-2xl border shadow-sm overflow-hidden">
@@ -263,6 +305,7 @@ const UsersTable = ({
               setCurrentPage(1);
             }}
             className="border rounded-md px-2 py-1.5 text-sm"
+            aria-label="Users per page"
           >
             {[10, 25, 50, 100].map((size) => (
               <option key={size} value={size}>
@@ -309,6 +352,7 @@ const UsersTable = ({
           <tbody className="divide-y">
             {paginatedUsers.map((user) => (
               <tr key={user.user_id} className="hover:bg-blue-50 transition">
+                {/* SELECTION */}
                 <td className="px-6 py-4">
                   <input
                     type="checkbox"
@@ -328,7 +372,9 @@ const UsersTable = ({
                 <td className="px-6 py-4 font-medium">
                   {enableNavigation ? (
                     <NavLink
-                      to={`${basePath}/users/${encodeURIComponent(user.user_id)}`}
+                      to={`${basePath}/users/${encodeURIComponent(
+                        user.user_id,
+                      )}`}
                       className="text-blue-600 hover:underline"
                     >
                       {user.user_id}
@@ -375,13 +421,13 @@ const UsersTable = ({
       {totalPages > 1 && (
         <div className="px-6 py-4 border-t bg-gray-50 flex justify-between items-center text-sm">
           <span className="text-gray-600">
-            Page {currentPage} of {totalPages}
+            Page {safeCurrentPage} of {totalPages}
           </span>
 
           <div className="flex items-center gap-1">
             <button
-              disabled={currentPage === 1}
-              onClick={() => setCurrentPage((page) => page - 1)}
+              disabled={safeCurrentPage === 1}
+              onClick={() => setCurrentPage(safeCurrentPage - 1)}
               className="px-3 py-1.5 border rounded-md disabled:opacity-40 hover:bg-gray-100"
             >
               Prev
@@ -391,8 +437,9 @@ const UsersTable = ({
               <button
                 key={page}
                 onClick={() => setCurrentPage(page)}
+                aria-current={page === safeCurrentPage ? "page" : undefined}
                 className={`px-3 py-1.5 border rounded-md text-sm ${
-                  page === currentPage
+                  page === safeCurrentPage
                     ? "bg-blue-600 text-white border-blue-600"
                     : "hover:bg-gray-100"
                 }`}
@@ -402,8 +449,8 @@ const UsersTable = ({
             ))}
 
             <button
-              disabled={currentPage === totalPages}
-              onClick={() => setCurrentPage((page) => page + 1)}
+              disabled={safeCurrentPage === totalPages}
+              onClick={() => setCurrentPage(safeCurrentPage + 1)}
               className="px-3 py-1.5 border rounded-md disabled:opacity-40 hover:bg-gray-100"
             >
               Next
