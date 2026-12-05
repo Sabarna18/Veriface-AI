@@ -158,6 +158,3 @@ face-attendance-system/
 └── README.md                       # Project overview & setup guide
 
 
-
-swagger docs = https://veriface-ai-backend-5f5y.onrender.com/docs
-health check = https://veriface-ai-backend-5f5y.onrender.com/health

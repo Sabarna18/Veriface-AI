@@ -79,9 +79,16 @@ export const publicApi = {
 
   // GET /users/{user_id}/image
   getUserFaceImage: (userId, classroomId) => {
-    return httpPublic(`/users/${userId}/image?classroom_id=${classroomId}`, {
-      responseType: "blob",
+    const params = new URLSearchParams({
+      classroom_id: String(classroomId),
     });
+
+    return httpPublic(
+      `/users/${encodeURIComponent(userId)}/image?${params.toString()}`,
+      {
+        responseType: "blob",
+      },
+    );
   },
 
   /* ===============================

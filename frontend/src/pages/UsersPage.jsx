@@ -1,15 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { useParams } from "react-router";
 
-import {
-  fetchUsers,
-  deleteUser,
-  deleteMultipleUsers,
-  deleteAllUsers,
-} from "../api";
+import { deleteUser, deleteMultipleUsers, deleteAllUsers } from "../api";
 
 import UsersTable from "../components/tables/UsersTable";
 import { useToast } from "../components/ui/useToast";
+import { useClassroomUsers } from "../hooks/useClassroomUsers";
 
 /**
  * UsersPage
@@ -18,80 +14,79 @@ import { useToast } from "../components/ui/useToast";
  *
  * Route:
  * /classrooms/:classroomId/users
+ *
+ * Data handling:
+ * - Cache-first user loading through useClassroomUsers.
+ * - Manual refresh through the hook.
+ * - Avatar caching handled by UsersTable.
+ * - Cache invalidation handled by the hook after mutations.
  */
 const UsersPage = () => {
-  // Get classroom ID directly from the route.
   const { classroomId } = useParams();
-
   const { toast } = useToast();
 
-  const [users, setUsers] = useState([]);
   const [selectedUsers, setSelectedUsers] = useState([]);
-  const [loading, setLoading] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  const { users, loading, refreshing, error, refresh } =
+    useClassroomUsers(classroomId);
 
   /* =======================
-     FETCH USERS
-     ======================= */
-
-  const loadUsers = useCallback(async () => {
-    if (!classroomId) {
-      setUsers([]);
-      return;
-    }
-
-    setLoading(true);
-
-    try {
-      const response = await fetchUsers(classroomId);
-
-      setUsers(response?.users ?? []);
-    } catch (err) {
-      console.error("Failed to load users:", err);
-
-      setUsers([]);
-
-      toast.error(err?.message || "Failed to load users");
-    } finally {
-      setLoading(false);
-    }
-  }, [classroomId, toast]);
-
-  /* =======================
-     LOAD ON CLASSROOM CHANGE
+     RESET SELECTION
      ======================= */
 
   useEffect(() => {
-    loadUsers();
-  }, [loadUsers]);
+    setSelectedUsers([]);
+  }, [classroomId]);
+
+  /* =======================
+     MANUAL REFRESH
+     ======================= */
+
+  const handleRefresh = useCallback(async () => {
+    try {
+      await refresh();
+    } catch (err) {
+      toast.error(err?.message || "Failed to refresh users");
+    }
+  }, [refresh, toast]);
 
   /* =======================
      DELETE SINGLE USER
      ======================= */
 
-  const handleDeleteUser = async (userId) => {
-    if (!classroomId) return;
+  const handleDeleteUser = useCallback(
+    async (userId) => {
+      if (!classroomId || deleting) return;
 
-    if (!window.confirm(`Delete user ${userId}?`)) {
-      return;
-    }
+      if (!window.confirm(`Delete user ${userId}?`)) {
+        return;
+      }
 
-    try {
-      await deleteUser(userId, classroomId);
+      setDeleting(true);
 
-      toast.success(`User ${userId} deleted`);
+      try {
+        await deleteUser(userId, classroomId);
 
-      await loadUsers();
-    } catch (err) {
-      toast.error(err?.message || "Failed to delete user");
-    }
-  };
+        toast.success(`User ${userId} deleted`);
+
+        // Force a fresh API request and update the local cache.
+        await refresh();
+      } catch (err) {
+        toast.error(err?.message || "Failed to delete user");
+      } finally {
+        setDeleting(false);
+      }
+    },
+    [classroomId, deleting, refresh, toast],
+  );
 
   /* =======================
      DELETE SELECTED USERS
      ======================= */
 
-  const handleDeleteSelected = async () => {
-    if (!classroomId) return;
+  const handleDeleteSelected = useCallback(async () => {
+    if (!classroomId || deleting) return;
 
     if (selectedUsers.length === 0) {
       toast.info("No users selected");
@@ -102,6 +97,8 @@ const UsersPage = () => {
       return;
     }
 
+    setDeleting(true);
+
     try {
       await deleteMultipleUsers(selectedUsers, classroomId);
 
@@ -109,22 +106,26 @@ const UsersPage = () => {
 
       toast.success("Selected users deleted");
 
-      await loadUsers();
+      await refresh();
     } catch (err) {
       toast.error(err?.message || "Failed to delete users");
+    } finally {
+      setDeleting(false);
     }
-  };
+  }, [classroomId, deleting, selectedUsers, refresh, toast]);
 
   /* =======================
      DELETE ALL USERS
      ======================= */
 
-  const handleDeleteAll = async () => {
-    if (!classroomId) return;
+  const handleDeleteAll = useCallback(async () => {
+    if (!classroomId || deleting) return;
 
     if (!window.confirm("Delete ALL users in this classroom?")) {
       return;
     }
+
+    setDeleting(true);
 
     try {
       await deleteAllUsers(classroomId);
@@ -133,11 +134,13 @@ const UsersPage = () => {
 
       toast.success("All users deleted");
 
-      await loadUsers();
+      await refresh();
     } catch (err) {
       toast.error(err?.message || "Failed to delete all users");
+    } finally {
+      setDeleting(false);
     }
-  };
+  }, [classroomId, deleting, refresh, toast]);
 
   /* =======================
      MISSING CLASSROOM
@@ -174,24 +177,24 @@ const UsersPage = () => {
       {/* ACTION BAR */}
       <div className="bg-white border rounded-lg shadow-sm px-4 py-3 flex flex-wrap gap-3 items-center">
         <button
-          onClick={loadUsers}
-          disabled={loading}
+          onClick={handleRefresh}
+          disabled={loading || refreshing || deleting}
           className="px-4 py-2 rounded-md text-sm font-medium bg-gray-100 hover:bg-gray-200 transition disabled:opacity-50 disabled:cursor-not-allowed"
         >
-          {loading ? "Refreshing..." : "Refresh"}
+          {refreshing ? "Refreshing..." : "Refresh"}
         </button>
 
         <button
           onClick={handleDeleteSelected}
-          disabled={loading || selectedUsers.length === 0}
+          disabled={loading || deleting || selectedUsers.length === 0}
           className="px-4 py-2 rounded-md text-sm font-medium bg-red-50 text-red-600 border border-red-200 disabled:opacity-40 disabled:cursor-not-allowed hover:bg-red-100 transition"
         >
-          Delete Selected
+          {deleting ? "Deleting..." : "Delete Selected"}
         </button>
 
         <button
           onClick={handleDeleteAll}
-          disabled={loading}
+          disabled={loading || deleting || users.length === 0}
           className="px-4 py-2 rounded-md text-sm font-medium bg-red-600 text-white hover:bg-red-700 transition disabled:opacity-50 disabled:cursor-not-allowed"
         >
           Delete All
@@ -210,16 +213,40 @@ const UsersPage = () => {
           <div className="py-10 text-center text-sm text-gray-500">
             Loading users...
           </div>
+        ) : error && users.length === 0 ? (
+          <div className="py-10 text-center space-y-3">
+            <p className="text-sm text-red-600">
+              {error.message || "Failed to load users"}
+            </p>
+
+            <button
+              onClick={handleRefresh}
+              disabled={refreshing}
+              className="px-4 py-2 rounded-md text-sm font-medium bg-gray-100 hover:bg-gray-200 disabled:opacity-50"
+            >
+              Try Again
+            </button>
+          </div>
         ) : (
-          <UsersTable
-            users={users}
-            selectedUsers={selectedUsers}
-            onSelectChange={setSelectedUsers}
-            onDeleteUser={handleDeleteUser}
-            enableNavigation={true}
-            basePath={`/classrooms/${classroomId}`}
-            classroomId={classroomId}
-          />
+          <>
+            {error && (
+              <div className="mb-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-2">
+                <p className="text-sm text-amber-700">
+                  Could not refresh users. Showing previously cached data.
+                </p>
+              </div>
+            )}
+
+            <UsersTable
+              users={users}
+              selectedUsers={selectedUsers}
+              onSelectChange={setSelectedUsers}
+              onDeleteUser={handleDeleteUser}
+              enableNavigation={true}
+              basePath={`/classrooms/${classroomId}`}
+              classroomId={classroomId}
+            />
+          </>
         )}
       </div>
     </div>
