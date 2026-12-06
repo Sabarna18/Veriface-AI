@@ -1,3 +1,4 @@
+
 // src/api/httpPublic.js
 
 const API_BASE = (import.meta.env.VITE_API_URL || "/api").replace(/\/+$/, "");
@@ -10,42 +11,35 @@ const API_BASE = (import.meta.env.VITE_API_URL || "/api").replace(/\/+$/, "");
  * 2. Exactly one trailing slash before query parameters.
  * 3. Removes accidental duplicate slashes in the pathname.
  * 4. Preserves query parameters.
- *
- * Examples:
- *
- * users
- *      -> /users/
- *
- * /users
- *      -> /users/
- *
- * //users//
- *      -> /users/
- *
- * /users?classroom_id=1
- *      -> /users/?classroom_id=1
- *
- * //attendance//today?classroom_id=1
- *      -> /attendance/today/?classroom_id=1
  */
 function normalizeApiUrl(url) {
   const [rawPath, query] = url.split("?", 2);
 
-  // Remove accidental duplicate slashes.
   let path = rawPath.replace(/\/+/g, "/");
 
-  // Guarantee exactly one leading slash.
   path = `/${path.replace(/^\/+/, "")}`;
 
-  // Guarantee exactly one trailing slash.
   path = `${path.replace(/\/+$/, "")}/`;
 
   return query ? `${path}?${query}` : path;
 }
 
+/**
+ * Public HTTP client.
+ *
+ * Supported response types:
+ * - json (default)
+ * - blob (images and other binary resources)
+ */
 export async function httpPublic(
   url,
-  { method = "GET", body = null, headers = {}, isFormData = false } = {},
+  {
+    method = "GET",
+    body = null,
+    headers = {},
+    isFormData = false,
+    responseType = "json",
+  } = {},
 ) {
   // ---------------------------------------------------
   // HEADERS
@@ -57,7 +51,7 @@ export async function httpPublic(
 
   /**
    * Never manually set Content-Type for FormData.
-   * The browser generates the multipart boundary.
+   * Browser generates the multipart boundary.
    */
   if (body !== null && !isFormData && method !== "GET" && method !== "HEAD") {
     finalHeaders["Content-Type"] = "application/json";
@@ -102,36 +96,61 @@ export async function httpPublic(
   }
 
   // ---------------------------------------------------
-  // RESPONSE PARSING
-  // ---------------------------------------------------
-
-  const text = await response.text();
-
-  let data = null;
-
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      throw new Error("Server returned an invalid response");
-    }
-  }
-
-  // ---------------------------------------------------
   // ERROR HANDLING
   // ---------------------------------------------------
 
   if (!response.ok) {
+    const errorText = await response.text();
+
+    let errorData = null;
+
+    if (errorText) {
+      try {
+        errorData = JSON.parse(errorText);
+      } catch {
+        errorData = null;
+      }
+    }
+
     throw new Error(
-      data?.detail ??
-        data?.message ??
+      errorData?.detail ??
+        errorData?.message ??
+        errorText ??
         `Public request failed (${response.status})`,
     );
   }
 
   // ---------------------------------------------------
-  // SUCCESS
+  // BINARY RESPONSE
   // ---------------------------------------------------
 
-  return data;
+  if (responseType === "blob") {
+    const blob = await response.blob();
+
+    if (!blob.size) {
+      throw new Error("Server returned an empty binary response.");
+    }
+
+    return blob;
+  }
+
+  // ---------------------------------------------------
+  // JSON RESPONSE (DEFAULT)
+  // ---------------------------------------------------
+
+  if (responseType !== "json") {
+    throw new Error(`Unsupported response type: ${responseType}`);
+  }
+
+  const text = await response.text();
+
+  if (!text) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("Server returned an invalid JSON response.");
+  }
 }

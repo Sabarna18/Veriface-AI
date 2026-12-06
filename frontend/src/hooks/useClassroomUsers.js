@@ -1,16 +1,16 @@
 /**
  * VeriFace AI - Classroom Users Hook
  * ----------------------------------
- * Centralized classroom-scoped user retrieval.
+ * Classroom-scoped user retrieval with IndexedDB caching.
  *
  * Features:
- * - IndexedDB cache-first retrieval.
+ * - Cache-first retrieval.
  * - Automatic cache population.
  * - Manual force refresh.
- * - Concurrent request deduplication.
+ * - Concurrent API request deduplication.
  * - Classroom switching protection.
- * - Safe fallback when IndexedDB is unavailable.
- * - Separate loading and refreshing states.
+ * - React Strict Mode compatibility.
+ * - Independent loading and refreshing states.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -19,48 +19,10 @@ import { fetchUsers } from "../api";
 
 import { getCachedUsers, setCachedUsers } from "../utils/cache/userCache";
 
-
 /**
- * Deduplicate simultaneous API requests.
- *
- * Prevents duplicate requests caused by:
- * - React StrictMode effect execution.
- * - Multiple components requesting the same classroom.
+ * Deduplicate simultaneous backend requests.
  */
-
-
 const pendingRequests = new Map();
-
-/**
- * Fetch users from the backend.
- */
-const fetchClassroomUsers = async (classroomId) => {
-  const key = String(classroomId);
-
-  if (pendingRequests.has(key)) {
-    return pendingRequests.get(key);
-  }
-
-  const request = (async () => {
-    try {
-      const response = await fetchUsers(classroomId);
-
-      if (!Array.isArray(response?.users)) {
-        throw new Error(
-          "Invalid response received while fetching classroom users.",
-        );
-      }
-
-      return response.users;
-    } finally {
-      pendingRequests.delete(key);
-    }
-  })();
-
-  pendingRequests.set(key, request);
-
-  return request;
-};
 
 /**
  * Normalize classroom identifiers.
@@ -78,17 +40,101 @@ const normalizeClassroomId = (classroomId) => {
 };
 
 /**
+ * Fetch classroom users from the backend.
+ *
+ * Concurrent requests for the same classroom
+ * share the same promise.
+ */
+const fetchClassroomUsers = (classroomId) => {
+  const key = String(classroomId);
+
+  const existingRequest = pendingRequests.get(key);
+
+  if (existingRequest) {
+    return existingRequest;
+  }
+
+  const request = (async () => {
+    try {
+      const response = await fetchUsers(classroomId);
+
+      if (!Array.isArray(response?.users)) {
+        throw new Error(
+          "Invalid response received while fetching classroom users.",
+        );
+      }
+
+      return response.users;
+    } finally {
+      // Only remove this request if it is still the active one.
+      if (pendingRequests.get(key) === request) {
+        pendingRequests.delete(key);
+      }
+    }
+  })();
+
+  pendingRequests.set(key, request);
+
+  return request;
+};
+
+/**
+ * Retrieve classroom users.
+ *
+ * force = false:
+ *   Read IndexedDB first.
+ *   Fetch backend only on cache miss.
+ *
+ * force = true:
+ *   Bypass IndexedDB.
+ *   Fetch backend and update cache.
+ */
+const retrieveClassroomUsers = async (classroomId, force = false) => {
+  if (!classroomId) {
+    return [];
+  }
+
+  /**
+   * CACHE-FIRST RETRIEVAL
+   */
+  if (!force) {
+    try {
+      const cachedUsers = await getCachedUsers(classroomId);
+
+      // An empty array is a valid cached result.
+      if (Array.isArray(cachedUsers)) {
+        return cachedUsers;
+      }
+    } catch (cacheError) {
+      console.warn(
+        "[VeriFace Cache] Failed to read classroom users:",
+        cacheError,
+      );
+    }
+  }
+
+  /**
+   * BACKEND RETRIEVAL
+   */
+  const freshUsers = await fetchClassroomUsers(classroomId);
+
+  /**
+   * CACHE POPULATION
+   */
+  try {
+    await setCachedUsers(classroomId, freshUsers);
+  } catch (cacheError) {
+    console.warn(
+      "[VeriFace Cache] Failed to save classroom users:",
+      cacheError,
+    );
+  }
+
+  return freshUsers;
+};
+
+/**
  * useClassroomUsers
- *
- * @param {string|number} classroomId
- *
- * @returns {{
- *   users: Array,
- *   loading: boolean,
- *   refreshing: boolean,
- *   error: Error|null,
- *   refresh: Function
- * }}
  */
 const useClassroomUsers = (classroomId) => {
   const normalizedClassroomId = normalizeClassroomId(classroomId);
@@ -98,167 +144,125 @@ const useClassroomUsers = (classroomId) => {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
 
-  // Identifies the latest active loading operation.
+  /**
+   * Keep the latest users available without
+   * making callbacks depend on React state.
+   */
+  const usersRef = useRef([]);
+
+  /**
+   * Identifies the currently valid operation.
+   */
   const requestIdRef = useRef(0);
 
   /**
-   * Check whether an operation is still valid.
-   *
-   * Prevents responses from previous classrooms or
-   * outdated requests from modifying current state.
+   * Centralized state update.
    */
-  const isCurrentRequest = (requestId) => {
-    return requestIdRef.current === requestId;
+  const updateUsers = (nextUsers) => {
+    usersRef.current = nextUsers;
+    setUsers(nextUsers);
   };
 
   /**
-   * Load classroom users.
+   * AUTOMATIC INITIAL LOADING
    *
-   * Default:
-   * - Return valid cached users.
-   * - Fetch from API only when cache is unavailable.
-   *
-   * force: true:
-   * - Bypass cache.
-   * - Fetch fresh users from the backend.
-   * - Replace cached metadata.
-   */
-  const loadUsers = useCallback(
-    async ({ force = false } = {}) => {
-      if (!normalizedClassroomId) {
-        setUsers([]);
-        setLoading(false);
-        setRefreshing(false);
-        setError(null);
-
-        return [];
-      }
-
-      const requestId = ++requestIdRef.current;
-
-      setError(null);
-
-      /**
-       * CACHE-FIRST RETRIEVAL
-       */
-      if (!force) {
-        try {
-          const cachedUsers = await getCachedUsers(normalizedClassroomId);
-
-          if (!isCurrentRequest(requestId)) {
-            return [];
-          }
-
-          if (cachedUsers !== null) {
-            setUsers(cachedUsers);
-            setLoading(false);
-            setRefreshing(false);
-
-            return cachedUsers;
-          }
-        } catch (cacheError) {
-          // IndexedDB failure must not prevent API retrieval.
-          console.warn(
-            "[VeriFace Cache] Failed to read user cache:",
-            cacheError,
-          );
-        }
-      }
-
-      /**
-       * API RETRIEVAL
-       */
-      const hasExistingUsers = users.length > 0;
-
-      if (hasExistingUsers || force) {
-        setRefreshing(true);
-      } else {
-        setLoading(true);
-      }
-
-      try {
-        const freshUsers = await fetchClassroomUsers(normalizedClassroomId);
-
-        if (!isCurrentRequest(requestId)) {
-          return freshUsers;
-        }
-
-        /**
-         * Update React state.
-         */
-        setUsers(freshUsers);
-
-        /**
-         * Persist the API response.
-         *
-         * Cache failure should not invalidate
-         * successfully retrieved API data.
-         */
-        try {
-          await setCachedUsers(normalizedClassroomId, freshUsers);
-        } catch (cacheError) {
-          console.warn(
-            "[VeriFace Cache] Failed to save user cache:",
-            cacheError,
-          );
-        }
-
-        return freshUsers;
-      } catch (fetchError) {
-        if (!isCurrentRequest(requestId)) {
-          return [];
-        }
-
-        setError(fetchError);
-
-        throw fetchError;
-      } finally {
-        if (isCurrentRequest(requestId)) {
-          setLoading(false);
-          setRefreshing(false);
-        }
-      }
-    },
-    [normalizedClassroomId, users.length],
-  );
-
-  /**
-   * Automatically load users when classroom changes.
+   * This effect depends ONLY on the classroom ID.
+   * It cannot be retriggered by users state updates.
    */
   useEffect(() => {
+    const requestId = ++requestIdRef.current;
+
     if (!normalizedClassroomId) {
-      setUsers([]);
+      updateUsers([]);
       setLoading(false);
       setRefreshing(false);
       setError(null);
 
-      return;
+      return () => {
+        requestIdRef.current += 1;
+      };
     }
 
-    // Avoid displaying the previous classroom's records.
-    setUsers([]);
+    // Reset state when switching classrooms.
+    updateUsers([]);
+
     setLoading(true);
     setRefreshing(false);
     setError(null);
 
-    loadUsers().catch((err) => {
-      console.error("[VeriFace] Failed to load classroom users:", err);
-    });
+    retrieveClassroomUsers(normalizedClassroomId)
+      .then((freshUsers) => {
+        if (requestIdRef.current !== requestId) {
+          return;
+        }
+
+        updateUsers(freshUsers);
+      })
+      .catch((fetchError) => {
+        if (requestIdRef.current !== requestId) {
+          return;
+        }
+
+        setError(fetchError);
+
+        console.error("[VeriFace] Failed to load classroom users:", fetchError);
+      })
+      .finally(() => {
+        if (requestIdRef.current === requestId) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      });
 
     return () => {
-      // Invalidate pending state updates on cleanup.
+      // Invalidate pending operations on cleanup.
       requestIdRef.current += 1;
     };
-  }, [normalizedClassroomId, loadUsers]);
+  }, [normalizedClassroomId]);
 
   /**
-   * Manual refresh.
+   * MANUAL FORCE REFRESH
    *
-   * Always bypasses the existing cache.
+   * Bypasses IndexedDB and retrieves fresh data.
    */
-  const refresh = useCallback(() => {
-    return loadUsers({ force: true });
-  }, [loadUsers]);
+  const refresh = useCallback(async () => {
+    if (!normalizedClassroomId) {
+      return [];
+    }
+
+    const requestId = ++requestIdRef.current;
+
+    setError(null);
+    setRefreshing(true);
+    setLoading(false);
+
+    try {
+      const freshUsers = await retrieveClassroomUsers(
+        normalizedClassroomId,
+        true,
+      );
+
+      if (requestIdRef.current !== requestId) {
+        return freshUsers;
+      }
+
+      updateUsers(freshUsers);
+
+      return freshUsers;
+    } catch (fetchError) {
+      if (requestIdRef.current !== requestId) {
+        return [];
+      }
+
+      setError(fetchError);
+      throw fetchError;
+    } finally {
+      if (requestIdRef.current === requestId) {
+        setRefreshing(false);
+        setLoading(false);
+      }
+    }
+  }, [normalizedClassroomId]);
 
   return {
     users,
